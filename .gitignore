@@ -1,0 +1,12 @@
+# Secrets & local environment
+.env
+
+# Error screenshots / Playwright artifacts
+artifacts/
+storage_state.json
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
