@@ -111,10 +111,30 @@ def is_login_page(page: Page) -> bool:
     return page.locator(LOGIN_FORM_SELECTOR).count() > 0
 
 
+def safe_goto(page: Page, url: str, retries: int = 3) -> None:
+    """Navigate to url with retries for transient redirects or network hiccups."""
+    last_exc: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=DEFAULT_TIMEOUT_MS)
+            return
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries:
+                logger.warning(
+                    "Navigation attempt %d/%d failed (%s); retrying...",
+                    attempt,
+                    retries,
+                    exc,
+                )
+                page.wait_for_timeout(2_000)
+    raise RuntimeError(f"Navigation to {url} failed after {retries} attempts: {last_exc}")
+
+
 def ensure_logged_in(page: Page, username: str, password: str) -> None:
     """Navigate to Team Approvals and log in if redirected to the login page."""
     logger.info("Navigating to EGPI CRM Team Approvals page...")
-    page.goto(TEAM_APPROVALS_URL, wait_until="domcontentloaded")
+    safe_goto(page, TEAM_APPROVALS_URL)
 
     if not is_login_page(page):
         logger.info("Already authenticated.")
@@ -133,8 +153,14 @@ def ensure_logged_in(page: Page, username: str, password: str) -> None:
             "Login failed: still on the EGPI login page after submitting credentials."
         )
 
+    # Allow any post-login dashboard redirect/scripts to settle before navigating.
+    try:
+        page.wait_for_load_state("networkidle", timeout=10_000)
+    except PlaywrightTimeoutError:
+        pass
+
     logger.info("Login succeeded. Navigating to Team Approvals URL...")
-    page.goto(TEAM_APPROVALS_URL, wait_until="domcontentloaded")
+    safe_goto(page, TEAM_APPROVALS_URL)
 
     if is_login_page(page):
         raise RuntimeError(
@@ -158,7 +184,7 @@ def verify_filters(page: Page) -> None:
 
     if not url_ok:
         logger.info("URL parameters drifted (%s); re-navigating to target URL.", page.url)
-        page.goto(TEAM_APPROVALS_URL, wait_until="domcontentloaded")
+        safe_goto(page, TEAM_APPROVALS_URL)
 
     page.locator(APPROVAL_STATUS_SELECT).wait_for(state="attached")
 
@@ -307,14 +333,12 @@ def main() -> int:
         logger.error("%s", exc)
         return 1
 
-    page: Page | None = None
-    try:
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=not args.headed)
-            context = browser.new_context(viewport={"width": 1366, "height": 900})
-            page = context.new_page()
-            page.set_default_timeout(DEFAULT_TIMEOUT_MS)
-
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=not args.headed)
+        context = browser.new_context(viewport={"width": 1366, "height": 900})
+        page = context.new_page()
+        page.set_default_timeout(DEFAULT_TIMEOUT_MS)
+        try:
             ensure_logged_in(page, username, password)
             batches, total_visits = approve_all_pending_visits(
                 page, max_iterations=args.max_iterations
@@ -328,14 +352,14 @@ def main() -> int:
                     total_visits,
                     batches,
                 )
-
+            return 0
+        except Exception as exc:
+            logger.error("Automation failed: %s", exc)
+            save_error_screenshot(page, label="egpi_error")
+            return 1
+        finally:
             context.close()
             browser.close()
-            return 0
-    except Exception as exc:
-        logger.error("Automation failed: %s", exc)
-        save_error_screenshot(page, label="egpi_error")
-        return 1
 
 
 if __name__ == "__main__":
